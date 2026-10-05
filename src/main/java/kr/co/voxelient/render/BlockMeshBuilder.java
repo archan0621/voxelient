@@ -129,7 +129,6 @@ public class BlockMeshBuilder {
             Vector3 copiedPos = new Vector3(pos);
             boolean[] copiedVisibleFaces = visibleFaces.clone();
             accumulator.blocks.add(new BlockData(copiedPos, block.blockType, copiedVisibleFaces, renderLayer));
-            accumulator.visibleFacesMap.put(copiedPos, copiedVisibleFaces);
         }
 
         Map<RenderSectionKey, SectionBuildInput> sectionInputs = new HashMap<>();
@@ -140,7 +139,6 @@ public class BlockMeshBuilder {
             sectionInputs.put(key, new SectionBuildInput(
                 key,
                 List.copyOf(accumulator.blocks),
-                Map.copyOf(accumulator.visibleFacesMap),
                 new BoundingBox(accumulator.bounds.min.cpy(), accumulator.bounds.max.cpy()),
                 accumulator.visibilityGraph.computeVisibility()
             ));
@@ -166,10 +164,19 @@ public class BlockMeshBuilder {
         Map<RenderSectionKey, CompiledSectionMesh> compiledSections = new HashMap<>();
         for (Map.Entry<RenderSectionKey, SectionBuildInput> entry : sectionInputs.entrySet()) {
             SectionBuildInput input = entry.getValue();
-            List<GreedyMeshBuilder.MergedQuad> mergedQuads = GreedyMeshBuilder.buildGreedyMesh(input.blocks(), input.visibleFacesMap());
+            List<GreedyMeshBuilder.MergedQuad> faces = new ArrayList<>();
+            for (BlockData block : input.blocks()) {
+                for (int direction = 0; direction < 6; direction++) {
+                    if (block.visibleFaces[direction]) {
+                        faces.add(new GreedyMeshBuilder.MergedQuad(
+                            block.position, 1, 1, block.blockType, direction, block.renderLayer
+                        ));
+                    }
+                }
+            }
             compiledSections.put(entry.getKey(), new CompiledSectionMesh(
                 entry.getKey(),
-                List.copyOf(mergedQuads),
+                List.copyOf(faces),
                 new BoundingBox(input.bounds().min.cpy(), input.bounds().max.cpy()),
                 input.visibility()
             ));
@@ -476,7 +483,6 @@ public class BlockMeshBuilder {
     public record SectionBuildInput(
         RenderSectionKey key,
         List<BlockData> blocks,
-        Map<Vector3, boolean[]> visibleFacesMap,
         BoundingBox bounds,
         SectionVisibility visibility
     ) {
@@ -492,7 +498,6 @@ public class BlockMeshBuilder {
 
     private static class SectionBuildAccumulator {
         private final List<BlockData> blocks = new ArrayList<>();
-        private final Map<Vector3, boolean[]> visibleFacesMap = new HashMap<>();
         private final SectionVisibilityGraph visibilityGraph = new SectionVisibilityGraph();
         private final BoundingBox bounds;
 
