@@ -36,7 +36,8 @@ public class ChunkMeshManager {
     private static final int MAX_COMPLETED_BATCH_DRAINS_PER_FRAME = 1;
     private static final int MAX_PENDING_MESH_APPLICATIONS = 64;
     private static final int MAX_SECTION_VISIBILITY_TRAVERSAL_MESHES = 512;
-    private static final int MAX_MISSING_MESH_REPAIR_SCAN_CHUNKS = 96;
+    private static final int MAX_MISSING_MESH_REPAIR_SCAN_CHUNKS = 8;
+    private static final int MISSING_MESH_REPAIR_INTERVAL = 30;
     private static final long DEFAULT_MESH_APPLY_BUDGET_MS = 4L;
     private static final SectionVisibility DEFAULT_VISIBILITY = SectionVisibility.allVisible();
 
@@ -60,6 +61,8 @@ public class ChunkMeshManager {
     private ChunkMeshStats stats = ChunkMeshStats.empty();
     private int frameCanceledCompileTasks = 0;
     private int frameStaleCompileResults = 0;
+    private Iterator<Chunk> repairScanIterator = java.util.Collections.emptyIterator();
+    private int repairScanCountdown = 0;
 
     public ChunkMeshManager(
         World world,
@@ -580,6 +583,8 @@ public class ChunkMeshManager {
         activeCompileTasks.clear();
         completedCompiles.clear();
         pendingMeshApplications.clear();
+        repairScanIterator = java.util.Collections.emptyIterator();
+        repairScanCountdown = 0;
         stats = ChunkMeshStats.empty();
         meshBuilder.dispose();
         inFlightCompiles = 0;
@@ -652,14 +657,26 @@ public class ChunkMeshManager {
             return 0;
         }
 
+        if (repairScanCountdown > 0) {
+            repairScanCountdown--;
+            return 0;
+        }
+        repairScanCountdown = MISSING_MESH_REPAIR_INTERVAL - 1;
+        if (!repairScanIterator.hasNext()) {
+            repairScanIterator = chunkManager.getLoadedChunks().iterator();
+        }
+
         int repaired = 0;
-        for (Chunk chunk : chunkManager.getVisibleGeneratedChunksByDistance(MAX_MISSING_MESH_REPAIR_SCAN_CHUNKS)) {
-            if (repaired >= maxChunks) {
-                break;
-            }
+        // ponytail: bounded fallback; normal load/edit/deferred events enqueue work immediately.
+        int scanned = 0;
+        while (repairScanIterator.hasNext() && scanned < MAX_MISSING_MESH_REPAIR_SCAN_CHUNKS
+            && repaired < maxChunks) {
+            Chunk chunk = repairScanIterator.next();
+            scanned++;
 
             ChunkCoord coord = chunk.getCoord();
-            if (target.containsKey(coord)) {
+            if (target.containsKey(coord) || chunkManager.getChunk(coord) != chunk
+                || !chunk.isGenerated() || !chunkManager.isChunkVisible(coord)) {
                 continue;
             }
 
@@ -682,9 +699,8 @@ public class ChunkMeshManager {
         }
 
         ChunkCoord coord = chunk.getCoord();
-        for (Chunk.BlockData block : chunk.getBlocks()) {
-            int sectionY = Chunk.getRenderSectionIndex(block.pos.y());
-            if (!Chunk.isValidRenderSectionIndex(sectionY)) {
+        for (int sectionY = 0; sectionY < Chunk.getRenderSectionCount(); sectionY++) {
+            if (!chunk.hasBlocksInRenderSection(sectionY)) {
                 continue;
             }
 

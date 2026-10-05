@@ -7,11 +7,64 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Map;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Collection;
+import java.util.Iterator;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class ChunkMeshManagerStateTest {
+    @Test
+    void repairIsBoundedThrottledAndReachesBeyondTheFirst96ChunksWithoutReadingBlocks() throws Exception {
+        World world = new World(null);
+        ChunkMeshManager manager = new ChunkMeshManager(world, null, null, null);
+        try {
+            for (int i = 0; i < 100; i++) {
+                Chunk chunk = new Chunk(new ChunkCoord(i, 0)) {
+                    @Override public Collection<BlockData> getBlocks() {
+                        throw new AssertionError("Repair must use section metadata, not enumerate blocks");
+                    }
+                };
+                chunk.addBlockLocal(0, 16, 0, 1);
+                chunk.markAsGenerated();
+                world.applyChunk(chunk);
+            }
+            var chunks = new ArrayList<>(world.getChunkManager().getLoadedChunks());
+            Chunk last = chunks.get(chunks.size() - 1);
+            Set<RenderSectionKey> knownEmpty = field(manager, "emptySections");
+            for (Chunk chunk : chunks) {
+                if (chunk != last) knownEmpty.add(new RenderSectionKey(chunk.getCoord(), 1));
+            }
+            while (world.getChunkManager().pollDirtySection() != null) {}
+            Map<ChunkCoord, Set<Integer>> target = new HashMap<>();
+            Class<?>[] types = {Map.class, ChunkManager.class, int.class};
+            invoke(manager, "repairMissingVisibleMeshes", types, target, world.getChunkManager(), 2);
+            Iterator<Chunk> cursor = field(manager, "repairScanIterator");
+            // After one sweep exactly eight of the 100 chunks have been inspected.
+            int remaining = 0;
+            while (cursor.hasNext()) { cursor.next(); remaining++; }
+            assertEquals(92, remaining);
+            // Restore a fresh cursor to verify throttling and a full rotating sweep.
+            Field cursorField = manager.getClass().getDeclaredField("repairScanIterator");
+            cursorField.setAccessible(true);
+            cursorField.set(manager, world.getChunkManager().getLoadedChunks().iterator());
+            for (int i = 0; i < 29; i++) {
+                assertEquals(0, (int) invoke(manager, "repairMissingVisibleMeshes", types,
+                    target, world.getChunkManager(), 2));
+            }
+            assertTrue(target.isEmpty());
+            for (int i = 0; i < 30 * 13 && target.isEmpty(); i++) {
+                invoke(manager, "repairMissingVisibleMeshes", types, target, world.getChunkManager(), 2);
+            }
+            assertEquals(Set.of(1), target.get(last.getCoord()));
+        } finally {
+            manager.dispose();
+            world.dispose();
+        }
+    }
+
     @Test
     void fullyOccludedSectionKeepsVisibilityAndDoesNotNeedRepair() throws Exception {
         World world = new World(null);
