@@ -36,6 +36,7 @@ public class ChunkMeshManager {
     private static final int MAX_IN_FLIGHT_COMPILES = 2;
     private static final int MAX_COMPLETED_BATCH_DRAINS_PER_FRAME = 1;
     private static final int MAX_PENDING_MESH_APPLICATIONS = 64;
+    private static final int MAX_IDLE_RENDER_SLOTS = 128;
     private static final int MAX_SECTION_VISIBILITY_TRAVERSAL_MESHES = 512;
     private static final int MAX_MISSING_MESH_REPAIR_SCAN_CHUNKS = 8;
     private static final int MISSING_MESH_REPAIR_INTERVAL = 30;
@@ -45,6 +46,7 @@ public class ChunkMeshManager {
     private final World world;
     private final BlockMeshBuilder meshBuilder;
     private final Map<RenderSectionKey, ChunkMesh> meshes = new HashMap<>();
+    private final ArrayDeque<ChunkMesh> idleRenderSlots = new ArrayDeque<>();
     private final Map<RenderSectionKey, SectionVisibility> sectionVisibility = new HashMap<>();
     private final Map<RenderSectionKey, Integer> buildVersions = new HashMap<>();
     private final Set<RenderSectionKey> emptySections = new HashSet<>();
@@ -316,7 +318,7 @@ public class ChunkMeshManager {
 
         Chunk chunk = chunkManager.getChunk(key.chunkCoord());
         if (chunk == null || !chunk.isGenerated()) {
-            disposeSectionMesh(key);
+            recycleSectionMesh(key);
             sectionVisibility.remove(key);
             buildVersions.remove(key);
             emptySections.remove(key);
@@ -325,7 +327,7 @@ public class ChunkMeshManager {
             return false;
         }
         if (!chunkManager.isChunkVisible(key.chunkCoord())) {
-            disposeSectionMesh(key);
+            recycleSectionMesh(key);
             sectionVisibility.remove(key);
             buildVersions.remove(key);
             emptySections.remove(key);
@@ -337,23 +339,36 @@ public class ChunkMeshManager {
 
         BlockMeshBuilder.CompiledSectionMesh compiledSection = application.compiledSection();
         if (compiledSection == null) {
-            disposeSectionMesh(key);
+            recycleSectionMesh(key);
             sectionVisibility.remove(key);
             emptySections.add(key);
             invalidateTraversalCache();
             return true;
         }
 
-        sectionVisibility.put(key, compiledSection.visibility());
-        emptySections.remove(key);
-        invalidateTraversalCache();
-        disposeSectionMesh(key);
-        ChunkMesh mesh = meshBuilder.buildCompiledChunkMesh(compiledSection);
-        if (mesh != null) {
-            meshes.put(key, mesh);
-        } else {
+        if (compiledSection.mergedQuads().isEmpty()) {
+            recycleSectionMesh(key);
             emptySections.add(key);
+        } else {
+            ChunkMesh slot = meshes.get(key);
+            if (slot == null) {
+                slot = idleRenderSlots.pollLast();
+                if (slot == null) {
+                    slot = meshBuilder.newTerrainSlot();
+                }
+            }
+            try {
+                meshBuilder.updateTerrainSlot(slot, compiledSection);
+            } catch (RuntimeException failure) {
+                meshes.remove(key);
+                recycleSlot(slot);
+                throw failure;
+            }
+            meshes.put(key, slot);
+            emptySections.remove(key);
         }
+        sectionVisibility.put(key, compiledSection.visibility());
+        invalidateTraversalCache();
         return true;
     }
 
@@ -372,7 +387,7 @@ public class ChunkMeshManager {
             boolean missing = chunk == null || !chunk.isGenerated();
             boolean invisible = !missing && !chunkManager.isChunkVisible(entry.getKey().chunkCoord());
             if (missing || invisible) {
-                entry.getValue().dispose();
+                recycleSlot(entry.getValue());
                 sectionVisibility.remove(entry.getKey());
                 buildVersions.remove(entry.getKey());
                 emptySections.remove(entry.getKey());
@@ -580,6 +595,7 @@ public class ChunkMeshManager {
             mesh.dispose();
         }
         meshes.clear();
+        idleRenderSlots.clear();
         sectionVisibility.clear();
         buildVersions.clear();
         emptySections.clear();
@@ -606,7 +622,7 @@ public class ChunkMeshManager {
                 continue;
             }
 
-            entry.getValue().dispose();
+            recycleSlot(entry.getValue());
             sectionVisibility.remove(entry.getKey());
             buildVersions.remove(entry.getKey());
             emptySections.remove(entry.getKey());
@@ -920,10 +936,19 @@ public class ChunkMeshManager {
         }
     }
 
-    private void disposeSectionMesh(RenderSectionKey key) {
-        ChunkMesh mesh = meshes.remove(key);
-        if (mesh != null) {
-            mesh.dispose();
+    private void recycleSectionMesh(RenderSectionKey key) {
+        ChunkMesh slot = meshes.remove(key);
+        if (slot != null) {
+            recycleSlot(slot);
+        }
+    }
+
+    private void recycleSlot(ChunkMesh slot) {
+        if (idleRenderSlots.size() < MAX_IDLE_RENDER_SLOTS) {
+            slot.clear();
+            idleRenderSlots.addLast(slot);
+        } else {
+            slot.dispose();
         }
     }
 

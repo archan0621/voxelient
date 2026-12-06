@@ -2,15 +2,15 @@ package kr.co.voxelient.render;
 
 import com.badlogic.gdx.Gdx;
 import com.badlogic.gdx.graphics.GL20;
+import com.badlogic.gdx.graphics.Mesh;
 import com.badlogic.gdx.graphics.Texture;
-import com.badlogic.gdx.graphics.VertexAttributes;
 import com.badlogic.gdx.graphics.g3d.Material;
-import com.badlogic.gdx.graphics.g3d.Model;
 import com.badlogic.gdx.graphics.g3d.attributes.BlendingAttribute;
 import com.badlogic.gdx.graphics.g3d.attributes.DepthTestAttribute;
 import com.badlogic.gdx.graphics.g3d.attributes.TextureAttribute;
 import com.badlogic.gdx.graphics.g3d.utils.MeshPartBuilder;
-import com.badlogic.gdx.graphics.g3d.utils.ModelBuilder;
+import com.badlogic.gdx.graphics.g3d.model.MeshPart;
+import com.badlogic.gdx.graphics.g3d.utils.MeshBuilder;
 import com.badlogic.gdx.math.Vector3;
 import com.badlogic.gdx.math.collision.BoundingBox;
 import kr.co.voxelite.util.PerformanceLogger;
@@ -34,6 +34,13 @@ import java.util.Set;
  * Builds render meshes for chunks.
  */
 public class BlockMeshBuilder {
+    private static final BlockRenderLayer[] RENDER_LAYERS = BlockRenderLayer.values();
+
+    private final TerrainMeshPool terrainBuffers = new TerrainMeshPool();
+    private final Map<BlockRenderLayer, Material> terrainMaterials = new EnumMap<>(BlockRenderLayer.class);
+    private final MeshPart uploadPart = new MeshPart();
+    private final Vector3 uploadNormal = new Vector3();
+    private MeshBuilder uploadGeometry = new MeshBuilder();
     private final Texture blockAtlas;
     private final int atlasGridSize = 16;
     private final float tileSize = 1.0f / atlasGridSize;
@@ -222,69 +229,95 @@ public class BlockMeshBuilder {
             return null;
         }
 
-        long t0 = PerformanceLogger.now();
-        List<GreedyMeshBuilder.MergedQuad> mergedQuads = compiledSection.mergedQuads();
-        Map<BlockRenderLayer, List<GreedyMeshBuilder.MergedQuad>> quadsByLayer = groupQuadsByLayer(mergedQuads);
-
-        ChunkMesh mesh = new ChunkMesh();
-        mesh.setBounds(compiledSection.bounds());
-        mesh.setVisibility(compiledSection.visibility());
-        for (Map.Entry<BlockRenderLayer, List<GreedyMeshBuilder.MergedQuad>> entry : quadsByLayer.entrySet()) {
-            mesh.setModel(entry.getKey(), buildLayerModel(entry.getKey(), entry.getValue()));
+        ChunkMesh mesh = newTerrainSlot();
+        try {
+            updateTerrainSlot(mesh, compiledSection);
+            return mesh;
+        } catch (RuntimeException failure) {
+            mesh.dispose();
+            throw failure;
         }
-
-        long t1 = PerformanceLogger.now();
-        if (PerformanceLogger.shouldLogSlow(t1 - t0, PerformanceLogger.SLOW_MESH_BUILD_MS)) {
-            System.out.printf("[PERF][BlockMeshBuilder] buildCompiledChunkMesh: mesh=%dms quads=%d%n",
-                t1 - t0, mergedQuads.size());
-        }
-        return mesh;
     }
 
-    private Model buildLayerModel(BlockRenderLayer renderLayer, List<GreedyMeshBuilder.MergedQuad> quads) {
-        ModelBuilder builder = new ModelBuilder();
-        builder.begin();
+    ChunkMesh newTerrainSlot() {
+        return new ChunkMesh(terrainBuffers);
+    }
 
-        long attributes = VertexAttributes.Usage.Position
-            | VertexAttributes.Usage.Normal
-            | VertexAttributes.Usage.TextureCoordinates;
-
-        MeshPartBuilder meshPartBuilder = builder.part(
-            "chunk_" + renderLayer.name().toLowerCase(),
-            GL20.GL_TRIANGLES,
-            attributes,
-            createMaterial(renderLayer)
-        );
-
-        Vector3 normal = new Vector3();
-        float s = blockSize;
-        for (GreedyMeshBuilder.MergedQuad quad : quads) {
-            int textureIndex = getTextureForFace(quad.blockType, quad.direction);
-            int tileX = textureIndex % atlasGridSize;
-            int tileY = textureIndex / atlasGridSize;
-            float u = tileX * tileSize;
-            float v = tileY * tileSize;
-
-            createMergedFaceWithRepeatingUV(
-                meshPartBuilder,
-                quad.origin,
-                quad.width,
-                quad.height,
-                quad.direction,
-                s,
-                normal,
-                u,
-                v,
-                tileSize
-            );
+    void updateTerrainSlot(ChunkMesh slot, CompiledSectionMesh compiledSection) {
+        long started = PerformanceLogger.now();
+        List<GreedyMeshBuilder.MergedQuad> quads = compiledSection.mergedQuads();
+        Map<BlockRenderLayer, List<GreedyMeshBuilder.MergedQuad>> byLayer = groupQuadsByLayer(quads);
+        for (BlockRenderLayer layer : RENDER_LAYERS) {
+            List<GreedyMeshBuilder.MergedQuad> layerQuads = byLayer.get(layer);
+            int pages = layerQuads == null ? 0 : uploadLayer(slot, layer, layerQuads);
+            slot.trimTerrainLayer(layer, pages);
         }
+        slot.setBounds(compiledSection.bounds());
+        slot.setVisibility(compiledSection.visibility());
 
-        return builder.end();
+        long elapsed = PerformanceLogger.now() - started;
+        if (PerformanceLogger.shouldLogSlow(elapsed, PerformanceLogger.SLOW_MESH_BUILD_MS)) {
+            System.out.printf("[PERF][BlockMeshBuilder] updateTerrainSlot: mesh=%dms quads=%d%n",
+                elapsed, quads.size());
+        }
+    }
+
+    private int uploadLayer(ChunkMesh slot, BlockRenderLayer layer, List<GreedyMeshBuilder.MergedQuad> quads) {
+        Material material = terrainMaterials.computeIfAbsent(layer, this::createMaterial);
+        int page = 0;
+        int from = 0;
+        while (from < quads.size()) {
+            int end = from;
+            int quadCount = 0;
+            while (end < quads.size()) {
+                GreedyMeshBuilder.MergedQuad quad = quads.get(end);
+                long expandedCount = (long) quad.width * quad.height;
+                if (expandedCount <= 0 || expandedCount > TerrainMeshPool.MAX_PAGE_QUADS) {
+                    throw new IllegalArgumentException("Terrain quad is outside the supported mesh page size");
+                }
+                if (quadCount + expandedCount > TerrainMeshPool.MAX_PAGE_QUADS) {
+                    break;
+                }
+                quadCount += (int) expandedCount;
+                end++;
+            }
+
+            Mesh previous = slot.terrainBuffer(layer, page);
+            boolean reuse = TerrainMeshPool.fits(previous, quadCount);
+            Mesh buffer = reuse ? previous : terrainBuffers.obtain(quadCount);
+            try {
+                uploadGeometry.begin(TerrainMeshPool.ATTRIBUTES, GL20.GL_TRIANGLES);
+                uploadGeometry.part("terrain", GL20.GL_TRIANGLES, uploadPart);
+                uploadGeometry.ensureRectangles(quadCount);
+                for (int index = from; index < end; index++) {
+                    emitQuad(quads.get(index));
+                }
+                uploadGeometry.end(buffer);
+                slot.setTerrainPage(layer, page++, uploadPart, material);
+            } catch (RuntimeException failure) {
+                // Discard unfinished builder state and return any buffer the slot did not take.
+                uploadGeometry = new MeshBuilder();
+                if (!reuse) {
+                    terrainBuffers.release(buffer);
+                }
+                throw failure;
+            }
+            from = end;
+        }
+        return page;
+    }
+
+    private void emitQuad(GreedyMeshBuilder.MergedQuad quad) {
+        int textureIndex = getTextureForFace(quad.blockType, quad.direction);
+        float u = textureIndex % atlasGridSize * tileSize;
+        float v = textureIndex / atlasGridSize * tileSize;
+        createMergedFaceWithRepeatingUV(uploadGeometry, quad.origin, quad.width, quad.height,
+            quad.direction, blockSize, uploadNormal, u, v, tileSize);
     }
 
     private Map<BlockRenderLayer, List<GreedyMeshBuilder.MergedQuad>> groupQuadsByLayer(List<GreedyMeshBuilder.MergedQuad> quads) {
         Map<BlockRenderLayer, List<GreedyMeshBuilder.MergedQuad>> quadsByLayer = new EnumMap<>(BlockRenderLayer.class);
-        for (BlockRenderLayer renderLayer : BlockRenderLayer.values()) {
+        for (BlockRenderLayer renderLayer : RENDER_LAYERS) {
             quadsByLayer.put(renderLayer, new ArrayList<>());
         }
         for (GreedyMeshBuilder.MergedQuad quad : quads) {
@@ -475,6 +508,7 @@ public class BlockMeshBuilder {
     }
 
     public void dispose() {
+        terrainBuffers.dispose();
         if (blockAtlas != null) {
             blockAtlas.dispose();
         }
