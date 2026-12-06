@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.Map;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -99,23 +100,32 @@ class ChunkMeshManagerStateTest {
             assertTrue(compiled.mergedQuads().isEmpty());
             assertFalse(compiled.visibility().isVisible(SectionFace.WEST, SectionFace.EAST));
 
+            ChunkManager chunks = world.getChunkManager();
+            while (chunks.pollDirtySection() != null) {}
+            chunks.addDirtySection(center.getCoord(), 1);
+            manager.processDirtyChunks(1);
+            Map<RenderSectionKey, SectionVisibility> visibility = field(manager, "sectionVisibility");
+            long deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            while (!visibility.containsKey(key) && System.nanoTime() < deadline) {
+                manager.processDirtyChunks(0);
+                Thread.sleep(1);
+            }
+            assertNotNull(visibility.get(key));
+            assertFalse(visibility.get(key).isVisible(SectionFace.WEST, SectionFace.EAST));
+
             Map<RenderSectionKey, Integer> versions = field(manager, "buildVersions");
-            versions.put(key, 1);
             Class<?> applicationType = Class.forName(ChunkMeshManager.class.getName() + "$CompiledSectionApplication");
             Constructor<?> constructor = applicationType.getDeclaredConstructors()[0];
             constructor.setAccessible(true);
-            Object application = constructor.newInstance(key, 1, compiled);
-            assertEquals(true, invoke(manager, "applyCompiledSection",
-                new Class<?>[]{ChunkManager.class, applicationType}, world.getChunkManager(), application));
+            Object application = constructor.newInstance(key, versions.get(key), compiled);
 
-            Map<RenderSectionKey, SectionVisibility> visibility = field(manager, "sectionVisibility");
-            assertSame(compiled.visibility(), visibility.get(key));
             Set<Integer> missing = invoke(manager, "findMissingMeshSections", new Class<?>[]{Chunk.class}, center);
             assertFalse(missing.contains(1));
 
             // A block edit must still invalidate the cached no-geometry section.
-            while (world.getChunkManager().pollDirtySection() != null) {}
             world.removeBlock(new com.badlogic.gdx.math.Vector3(0, 16, 0));
+            assertEquals(false, invoke(manager, "applyCompiledSection",
+                new Class<?>[]{ChunkManager.class, applicationType}, world.getChunkManager(), application));
             assertTrue(world.getChunkManager().drainDirtySections(center.getCoord()).contains(1));
             var exposed = builder.compileSectionMeshes(builder.prepareSectionBuildInputs(
                 center, world.getChunkManager(), Set.of(1))).get(key);

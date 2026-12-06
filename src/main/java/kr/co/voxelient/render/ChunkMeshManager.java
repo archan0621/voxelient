@@ -10,6 +10,7 @@ import kr.co.voxelite.world.Chunk;
 import kr.co.voxelite.world.ChunkCoord;
 import kr.co.voxelite.world.ChunkManager;
 import kr.co.voxelite.world.RenderSectionKey;
+import kr.co.voxelite.world.SectionBlockSnapshot;
 import kr.co.voxelite.world.World;
 
 import java.util.ArrayDeque;
@@ -53,6 +54,8 @@ public class ChunkMeshManager {
     private final Queue<CompiledSectionApplication> pendingMeshApplications = new ConcurrentLinkedQueue<>();
     private final ExecutorService compileExecutor = Executors.newFixedThreadPool(2);
     private long nextCompileTaskId = 1L;
+    // A reload of the same section must not reuse a version still queued for upload.
+    private int nextBuildVersion = 1;
     private int inFlightCompiles = 0;
     private int visibilityRevision = 0;
     private int cachedTraversalRevision = -1;
@@ -87,12 +90,12 @@ public class ChunkMeshManager {
         frameCanceledCompileTasks = 0;
         frameStaleCompileResults = 0;
 
+        sweepStaleMeshes();
         MeshApplySummary applySummary = applyPendingMeshApplications(
             chunkManager,
             RenderFrameBudget.of(maxMeshApplicationsPerFrame, meshApplyBudgetMs)
         );
         int completedBatches = drainCompletedCompiles(MAX_COMPLETED_BATCH_DRAINS_PER_FRAME, chunkManager);
-        sweepStaleMeshes();
 
         boolean compileThrottled = pendingMeshApplications.size() >= MAX_PENDING_MESH_APPLICATIONS
             || completedCompiles.size() > 0;
@@ -305,7 +308,8 @@ public class ChunkMeshManager {
     private boolean applyCompiledSection(ChunkManager chunkManager, CompiledSectionApplication application) {
         RenderSectionKey key = application.key();
         Integer expectedVersion = buildVersions.get(key);
-        if (expectedVersion == null || !expectedVersion.equals(application.version())) {
+        if (expectedVersion == null || !expectedVersion.equals(application.version())
+            || chunkManager.isRenderSectionDirty(key)) {
             frameStaleCompileResults++;
             return false;
         }
@@ -779,15 +783,15 @@ public class ChunkMeshManager {
             return false;
         }
 
-        Map<RenderSectionKey, BlockMeshBuilder.SectionBuildInput> sectionInputs =
-            meshBuilder.prepareSectionBuildInputs(chunk, chunkManager, sections);
-        if (sectionInputs.isEmpty()) {
+        Map<RenderSectionKey, SectionBlockSnapshot> snapshots =
+            meshBuilder.captureSectionSnapshots(chunk, chunkManager, sections);
+        if (snapshots.isEmpty()) {
             return false;
         }
 
         Map<RenderSectionKey, Integer> versions = new HashMap<>();
-        for (RenderSectionKey key : sectionInputs.keySet()) {
-            int version = buildVersions.getOrDefault(key, 0) + 1;
+        for (RenderSectionKey key : snapshots.keySet()) {
+            int version = nextBuildVersion++;
             buildVersions.put(key, version);
             emptySections.remove(key);
             versions.put(key, version);
@@ -799,7 +803,7 @@ public class ChunkMeshManager {
         inFlightCompiles = activeCompileTasks.size();
         try {
             compileExecutor.submit(() -> {
-                completedCompiles.offer(runCompileTask(task, sectionInputs, chunkManager));
+                completedCompiles.offer(runCompileTask(task, snapshots));
             });
         } catch (RuntimeException e) {
             activeCompileTasks.remove(task.id());
@@ -811,17 +815,21 @@ public class ChunkMeshManager {
 
     private CompileBatchResult runCompileTask(
         RenderCompileTask task,
-        Map<RenderSectionKey, BlockMeshBuilder.SectionBuildInput> sectionInputs,
-        ChunkManager chunkManager
+        Map<RenderSectionKey, SectionBlockSnapshot> snapshots
     ) {
-        Map<RenderSectionKey, BlockMeshBuilder.CompiledSectionMesh> compiledSections = Map.of();
+        if (!task.start()) {
+            return new CompileBatchResult(task, Map.of());
+        }
+
+        Map<RenderSectionKey, BlockMeshBuilder.CompiledSectionMesh> compiledSections = new HashMap<>();
         try {
-            if (!task.start() || !isChunkVisibleAndGenerated(task.coord(), chunkManager)) {
-                task.cancel();
-                return new CompileBatchResult(task, compiledSections);
+            for (SectionBlockSnapshot snapshot : snapshots.values()) {
+                if (task.isCanceled()) {
+                    return new CompileBatchResult(task, Map.of());
+                }
+                compiledSections.put(snapshot.key(), meshBuilder.compileSectionSnapshot(snapshot));
             }
 
-            compiledSections = meshBuilder.compileSectionMeshes(sectionInputs);
             if (!task.isCanceled()) {
                 task.markUploading();
             }

@@ -17,9 +17,9 @@ import kr.co.voxelite.util.PerformanceLogger;
 import kr.co.voxelite.world.BlockManager;
 import kr.co.voxelite.world.BlockRenderLayer;
 import kr.co.voxelite.world.Chunk;
-import kr.co.voxelite.world.ChunkCoord;
 import kr.co.voxelite.world.ChunkManager;
 import kr.co.voxelite.world.RenderSectionKey;
+import kr.co.voxelite.world.SectionBlockSnapshot;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -64,96 +64,114 @@ public class BlockMeshBuilder {
     }
 
     public Map<RenderSectionKey, ChunkMesh> buildChunkMeshes(Chunk chunk, ChunkManager chunkManager, Collection<Integer> targetSections) {
-        Map<RenderSectionKey, SectionBuildInput> sectionInputs = prepareSectionBuildInputs(chunk, chunkManager, targetSections);
-        Map<RenderSectionKey, CompiledSectionMesh> compiledSections = compileSectionMeshes(sectionInputs);
-        return buildCompiledChunkMeshes(compiledSections);
+        return buildCompiledChunkMeshes(compileSectionSnapshots(captureSectionSnapshots(chunk, chunkManager, targetSections)));
     }
 
-    public Map<RenderSectionKey, SectionBuildInput> prepareSectionBuildInputs(
-        Chunk chunk,
-        ChunkManager chunkManager,
-        Collection<Integer> targetSections
+    Map<RenderSectionKey, SectionBlockSnapshot> captureSectionSnapshots(
+        Chunk chunk, ChunkManager chunkManager, Collection<Integer> targetSections
     ) {
-        long t0 = PerformanceLogger.now();
-        ChunkCoord chunkCoord = chunk.getCoord();
-        Collection<Chunk.BlockData> blocks = chunk.getBlocks();
         if (targetSections == null || targetSections.isEmpty()) {
             return Map.of();
         }
 
-        Set<Integer> requestedSections = new HashSet<>();
+        long started = PerformanceLogger.now();
+        Map<RenderSectionKey, SectionBlockSnapshot> snapshots = new HashMap<>();
         for (Integer sectionY : targetSections) {
             if (sectionY != null && Chunk.isValidRenderSectionIndex(sectionY)) {
-                requestedSections.add(sectionY);
+                RenderSectionKey key = new RenderSectionKey(chunk.getCoord(), sectionY);
+                snapshots.computeIfAbsent(key, ignored -> SectionBlockSnapshot.capture(chunk, chunkManager, sectionY));
             }
         }
-        if (requestedSections.isEmpty()) {
-            return Map.of();
+        long elapsed = PerformanceLogger.now() - started;
+        if (PerformanceLogger.shouldLogSlow(elapsed, PerformanceLogger.SLOW_MESH_PREPARE_MS)) {
+            System.out.printf("[PERF][BlockMeshBuilder] captureSectionSnapshots chunk(%d,%d): %d ms, sections=%d%n",
+                chunk.getCoord().x, chunk.getCoord().z, elapsed, snapshots.size());
         }
+        return Map.copyOf(snapshots);
+    }
 
-        Map<Integer, SectionBuildAccumulator> sectionData = new HashMap<>();
-        for (Integer sectionY : requestedSections) {
-            sectionData.put(sectionY, new SectionBuildAccumulator(chunk.getRenderSectionBounds(sectionY)));
+    public Map<RenderSectionKey, SectionBuildInput> prepareSectionBuildInputs(
+        Chunk chunk, ChunkManager chunkManager, Collection<Integer> targetSections
+    ) {
+        Map<RenderSectionKey, SectionBuildInput> inputs = new HashMap<>();
+        for (SectionBlockSnapshot snapshot : captureSectionSnapshots(chunk, chunkManager, targetSections).values()) {
+            List<BlockData> blocks = new ArrayList<>();
+            SectionVisibility visibility = visitVisibleBlocks(snapshot, (position, type, layer, faceMask) -> {
+                boolean[] visibleFaces = new boolean[6];
+                for (int face = 0; face < visibleFaces.length; face++) {
+                    visibleFaces[face] = (faceMask & (1 << face)) != 0;
+                }
+                blocks.add(new BlockData(position, type, visibleFaces, layer));
+            });
+            RenderSectionKey key = snapshot.key();
+            inputs.put(key, new SectionBuildInput(key, List.copyOf(blocks), sectionBounds(key), visibility));
         }
+        return inputs;
+    }
 
-        int skippedBlocks = 0;
+    Map<RenderSectionKey, CompiledSectionMesh> compileSectionSnapshots(
+        Map<RenderSectionKey, SectionBlockSnapshot> snapshots
+    ) {
+        Map<RenderSectionKey, CompiledSectionMesh> compiled = new HashMap<>();
+        for (SectionBlockSnapshot snapshot : snapshots.values()) {
+            compiled.put(snapshot.key(), compileSectionSnapshot(snapshot));
+        }
+        return compiled;
+    }
 
-        for (Chunk.BlockData block : blocks) {
-            Vector3 pos = block.getWorldPos(chunkCoord);
-            int sectionY = Chunk.getRenderSectionIndex(block.pos.y());
-            if (!requestedSections.contains(sectionY)) {
-                continue;
+    CompiledSectionMesh compileSectionSnapshot(SectionBlockSnapshot snapshot) {
+        List<GreedyMeshBuilder.MergedQuad> faces = new ArrayList<>();
+        SectionVisibility visibility = visitVisibleBlocks(snapshot, (position, type, layer, faceMask) -> {
+            for (int face = 0; face < 6; face++) {
+                if ((faceMask & (1 << face)) != 0) {
+                    faces.add(new GreedyMeshBuilder.MergedQuad(position, 1, 1, type, face, layer));
+                }
             }
+        });
+        return new CompiledSectionMesh(snapshot.key(), List.copyOf(faces), sectionBounds(snapshot.key()), visibility);
+    }
 
-            BlockRenderLayer renderLayer = getRenderLayer(block.blockType);
-            SectionBuildAccumulator accumulator = sectionData.get(sectionY);
-            if (isOpaqueForVisibility(renderLayer)) {
-                int localYInSection = block.pos.y() - sectionY * Chunk.RENDER_SECTION_HEIGHT;
-                accumulator.visibilityGraph.setOpaque(block.pos.x(), localYInSection, block.pos.z());
+    private SectionVisibility visitVisibleBlocks(SectionBlockSnapshot snapshot, VisibleBlockConsumer consumer) {
+        if (snapshot.isEmpty()) {
+            return SectionVisibility.allVisible();
+        }
+
+        RenderSectionKey key = snapshot.key();
+        int originX = key.chunkCoord().x * Chunk.CHUNK_SIZE;
+        int originY = key.sectionY() * Chunk.RENDER_SECTION_HEIGHT;
+        int originZ = key.chunkCoord().z * Chunk.CHUNK_SIZE;
+        SectionVisibilityGraph visibility = new SectionVisibilityGraph();
+        for (int y = 0; y < Chunk.RENDER_SECTION_HEIGHT; y++) {
+            for (int z = 0; z < Chunk.CHUNK_SIZE; z++) {
+                for (int x = 0; x < Chunk.CHUNK_SIZE; x++) {
+                    int type = snapshot.blockType(x, y, z);
+                    if (type < 0) {
+                        continue;
+                    }
+
+                    BlockRenderLayer layer = getRenderLayer(type);
+                    if (isOpaqueForVisibility(layer)) {
+                        visibility.setOpaque(x, y, z);
+                    }
+
+                    int faceMask = 0;
+                    if (isFaceVisible(type, layer, snapshot.blockType(x, y, z + 1))) faceMask |= 1;
+                    if (isFaceVisible(type, layer, snapshot.blockType(x, y, z - 1))) faceMask |= 1 << 1;
+                    if (isFaceVisible(type, layer, snapshot.blockType(x - 1, y, z))) faceMask |= 1 << 2;
+                    if (isFaceVisible(type, layer, snapshot.blockType(x + 1, y, z))) faceMask |= 1 << 3;
+                    if (isFaceVisible(type, layer, snapshot.blockType(x, y + 1, z))) faceMask |= 1 << 4;
+                    if (isFaceVisible(type, layer, snapshot.blockType(x, y - 1, z))) faceMask |= 1 << 5;
+                    if (faceMask != 0) {
+                        consumer.accept(new Vector3(originX + x, originY + y, originZ + z), type, layer, faceMask);
+                    }
+                }
             }
-
-            boolean[] visibleFaces = new boolean[6];
-            visibleFaces[0] = isFaceVisible(block.blockType, renderLayer, chunkManager.getBlockTypeAt(pos.x, pos.y, pos.z + 1));
-            visibleFaces[1] = isFaceVisible(block.blockType, renderLayer, chunkManager.getBlockTypeAt(pos.x, pos.y, pos.z - 1));
-            visibleFaces[2] = isFaceVisible(block.blockType, renderLayer, chunkManager.getBlockTypeAt(pos.x - 1, pos.y, pos.z));
-            visibleFaces[3] = isFaceVisible(block.blockType, renderLayer, chunkManager.getBlockTypeAt(pos.x + 1, pos.y, pos.z));
-            visibleFaces[4] = isFaceVisible(block.blockType, renderLayer, chunkManager.getBlockTypeAt(pos.x, pos.y + 1, pos.z));
-            visibleFaces[5] = isFaceVisible(block.blockType, renderLayer, chunkManager.getBlockTypeAt(pos.x, pos.y - 1, pos.z));
-
-            if (!visibleFaces[0] && !visibleFaces[1] && !visibleFaces[2]
-                && !visibleFaces[3] && !visibleFaces[4] && !visibleFaces[5]) {
-                skippedBlocks++;
-                continue;
-            }
-
-            Vector3 copiedPos = new Vector3(pos);
-            boolean[] copiedVisibleFaces = visibleFaces.clone();
-            accumulator.blocks.add(new BlockData(copiedPos, block.blockType, copiedVisibleFaces, renderLayer));
         }
+        return visibility.computeVisibility();
+    }
 
-        Map<RenderSectionKey, SectionBuildInput> sectionInputs = new HashMap<>();
-        for (Map.Entry<Integer, SectionBuildAccumulator> entry : sectionData.entrySet()) {
-            int sectionY = entry.getKey();
-            SectionBuildAccumulator accumulator = entry.getValue();
-            RenderSectionKey key = new RenderSectionKey(chunkCoord, sectionY);
-            sectionInputs.put(key, new SectionBuildInput(
-                key,
-                List.copyOf(accumulator.blocks),
-                new BoundingBox(accumulator.bounds.min.cpy(), accumulator.bounds.max.cpy()),
-                accumulator.visibilityGraph.computeVisibility()
-            ));
-        }
-
-        long ms = PerformanceLogger.now() - t0;
-        if (PerformanceLogger.shouldLogSlow(ms, PerformanceLogger.SLOW_MESH_PREPARE_MS)) {
-            System.out.printf("[PERF][BlockMeshBuilder] prepareSectionBuildInputs chunk(%d,%d): %d ms, sections=%d, skipped=%d%n",
-                chunkCoord.x,
-                chunkCoord.z,
-                ms,
-                sectionInputs.size(),
-                skippedBlocks);
-        }
-        return sectionInputs;
+    private static BoundingBox sectionBounds(RenderSectionKey key) {
+        return Chunk.getRenderSectionBounds(key.chunkCoord(), key.sectionY());
     }
 
     public Map<RenderSectionKey, CompiledSectionMesh> compileSectionMeshes(Map<RenderSectionKey, SectionBuildInput> sectionInputs) {
@@ -496,13 +514,8 @@ public class BlockMeshBuilder {
     ) {
     }
 
-    private static class SectionBuildAccumulator {
-        private final List<BlockData> blocks = new ArrayList<>();
-        private final SectionVisibilityGraph visibilityGraph = new SectionVisibilityGraph();
-        private final BoundingBox bounds;
-
-        private SectionBuildAccumulator(BoundingBox bounds) {
-            this.bounds = bounds;
-        }
+    @FunctionalInterface
+    private interface VisibleBlockConsumer {
+        void accept(Vector3 position, int type, BlockRenderLayer layer, int faceMask);
     }
 }
