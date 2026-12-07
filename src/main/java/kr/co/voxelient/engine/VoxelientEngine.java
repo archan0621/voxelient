@@ -55,7 +55,7 @@ public class VoxelientEngine {
         input = new InputHandler();
         input.getMouseHandler().setMouseSensitivity(config.mouseSensitivity);
 
-        cameraController = new CameraController(camera, coreEngine.getPlayer(), coreEngine.getPhysics(), input);
+        cameraController = new CameraController(camera, coreEngine.getPlayerView(), coreEngine.getPhysics(), input);
         cameraController.setMoveSpeed(config.playerMoveSpeed);
 
         chunkMeshManager = new ChunkMeshManager(

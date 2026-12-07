@@ -4,7 +4,8 @@ import com.badlogic.gdx.Gdx;
 import com.badlogic.gdx.Input;
 import com.badlogic.gdx.math.Vector3;
 import kr.co.voxelient.input.InputHandler;
-import kr.co.voxelite.entity.Player;
+import kr.co.voxelite.entity.PlayerView;
+import kr.co.voxelite.physics.PhysicsBody;
 import kr.co.voxelite.physics.PhysicsSystem;
 
 /**
@@ -12,14 +13,16 @@ import kr.co.voxelite.physics.PhysicsSystem;
  */
 public class CameraController {
     protected final FPSCamera camera;
-    protected final Player player;
+    protected final PhysicsBody player;
+    private final PlayerView playerView;
     protected final PhysicsSystem physicsSystem;
     protected final InputHandler inputHandler;
     protected float moveSpeed = 5f;
 
-    public CameraController(FPSCamera camera, Player player, PhysicsSystem physicsSystem, InputHandler inputHandler) {
+    public CameraController(FPSCamera camera, PlayerView playerView, PhysicsSystem physicsSystem, InputHandler inputHandler) {
         this.camera = camera;
-        this.player = player;
+        this.playerView = playerView;
+        this.player = playerView.getBody();
         this.physicsSystem = physicsSystem;
         this.inputHandler = inputHandler;
 
@@ -82,10 +85,10 @@ public class CameraController {
     }
 
     protected void updateCameraPosition() {
-        camera.setPosition(player.getEyePosition());
+        camera.setPosition(playerView.getEyePosition());
     }
 
-    public Player getPlayer() {
+    public PhysicsBody getPlayer() {
         return player;
     }
 
