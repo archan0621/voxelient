@@ -1,9 +1,10 @@
 plugins {
     id 'java-library'
+    id 'maven-publish'
 }
 
 group = 'kr.co.archan'
-version = '1.0-SNAPSHOT'
+version = providers.gradleProperty('voxeliteVersion').getOrElse('1.0-SNAPSHOT')
 
 repositories {
     mavenCentral()
@@ -12,6 +13,8 @@ repositories {
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
+    withSourcesJar()
+    withJavadocJar()
 }
 
 ext {
@@ -19,10 +22,11 @@ ext {
 }
 
 dependencies {
-    api "kr.co.archan:voxelite:1.0-SNAPSHOT"
+    api "kr.co.archan:voxelite:${project.version}"
     api "com.badlogicgames.gdx:gdx:$gdxVersion"
 
     testImplementation 'org.junit.jupiter:junit-jupiter:5.9.3'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
     testImplementation "com.badlogicgames.gdx:gdx-backend-headless:$gdxVersion"
     testImplementation "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-desktop"
 }
@@ -33,6 +37,28 @@ test {
 
 jar {
     archiveBaseName.set('voxelient')
-    archiveVersion.set('1.0-SNAPSHOT')
-    from sourceSets.main.output
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            pom {
+                name = 'Voxelient'
+                description = 'LibGDX rendering, camera and input for Voxelite voxel games.'
+                url = 'https://github.com/archan0621/voxelient'
+                scm {
+                    url = 'https://github.com/archan0621/voxelient'
+                    connection = 'scm:git:https://github.com/archan0621/voxelient.git'
+                }
+            }
+        }
+    }
+    repositories {
+        maven {
+            name = 'staging'
+            url = uri(providers.gradleProperty('publicationRepository').getOrElse(
+                layout.buildDirectory.dir('maven-staging').get().asFile.path))
+        }
+    }
 }
