@@ -1,5 +1,7 @@
 # Voxelient | LibGDX voxel rendering and client library
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 Voxelient connects a Voxelite world to a LibGDX desktop game. It handles first-person camera and input, section mesh compilation and upload, visible face rendering, render layers and screen-space block selection. Your application supplies an OpenGL backend, block textures and game rules.
 
 ## Build from source
@@ -22,4 +24,6 @@ For a runnable desktop integration, see [OpenCraft](https://github.com/archan062
 
 ## License
 
-This repository does not currently declare a repository-wide license. Contact the maintainers about redistribution.
+Voxelient's project-authored source code is licensed under the [Apache License, Version 2.0 (Apache-2.0)](LICENSE).
+
+See [NOTICE](NOTICE) for project attribution and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party terms.

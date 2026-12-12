@@ -39,6 +39,12 @@ jar {
     archiveBaseName.set('voxelient')
 }
 
+tasks.withType(Jar).configureEach {
+    from(['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) {
+        into 'META-INF'
+    }
+}
+
 publishing {
     publications {
         mavenJava(MavenPublication) {
@@ -47,6 +53,12 @@ publishing {
                 name = 'Voxelient'
                 description = 'LibGDX rendering, camera and input for Voxelite voxel games.'
                 url = 'https://github.com/archan0621/voxelient'
+                licenses {
+                    license {
+                        name = 'Apache License, Version 2.0'
+                        url = 'https://www.apache.org/licenses/LICENSE-2.0'
+                    }
+                }
                 scm {
                     url = 'https://github.com/archan0621/voxelient'
                     connection = 'scm:git:https://github.com/archan0621/voxelient.git'
